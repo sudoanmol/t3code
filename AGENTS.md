@@ -75,6 +75,8 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 - **Test data:** Always copy in (never symlink) and refresh `statev2.sqlite`, not `state.sqlite`. Bring `secrets` / `settings.json` only if the flow under test needs them.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
+- **Local desktop build (fork):** `RUSTUP_TOOLCHAIN=1.95 pnpm_config_verify_deps_before_run=false T3CODE_DESKTOP_VERSION=<nightly version> vp run dist:desktop:dmg:arm64`, with `.env` copied from `.env.example` for T3 Connect. The staging install drops `minimumReleaseAgeExclude`, so a machine-wide pnpm release-age rule blocks versions this repo already exempts.
+
 ## Verifying
 
 - Before you push, run `vp run check:changed`. **Do not run repo-wide checks** (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless asked—CI owns the full suite.
