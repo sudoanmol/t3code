@@ -1,12 +1,15 @@
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
+import { secondTick, toServerClock } from "@t3tools/client-runtime/clock";
+import { formatDuration as formatCountdown } from "@t3tools/shared/orchestrationTimingCopy";
 import {
   type LimitPace,
   type LimitPoolWindow,
@@ -17,7 +20,7 @@ import {
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
@@ -50,6 +53,11 @@ export interface ThreadDetailsUsageInput {
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  /** The conversation's latest token report, which carries the prompt cache expiry. */
+  readonly promptCache: Pick<
+    OrchestrationV2ProviderTurnTokenUsage,
+    "promptCacheExpiresAt" | "promptCacheTtlMs"
+  > | null;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -67,7 +75,9 @@ export function ThreadDetailsUsage({
   model,
   providers,
   sources,
-}: Omit<ThreadDetailsUsageInput, "contextWindow"> & { readonly environmentId: EnvironmentId }) {
+}: Omit<ThreadDetailsUsageInput, "contextWindow" | "promptCache"> & {
+  readonly environmentId: EnvironmentId;
+}) {
   const gt = useGT();
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
@@ -81,7 +91,7 @@ export function ThreadDetailsUsage({
       title={gt`Usage limits`}
       showHeading={false}
     >
-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto_auto] gap-x-3 text-xs">
         {resolved?.kind === "pool" ? (
           resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
         ) : resolved?.limits.needsUsageAccess && providerInstanceId !== null ? (
@@ -147,11 +157,11 @@ function UsageAccessRow({
   if (provider === undefined) return null;
   return (
     <>
-      <div className="col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5">
+      <div className="col-span-full grid h-6 grid-cols-subgrid items-center px-2.5">
         <span className="text-muted-foreground">
           {gt({ context: "usage limits row label" })`Limits`}
         </span>
-        <span className="col-span-2 text-end">
+        <span className="col-start-2 -col-end-1 text-end">
           {canAnswer ? (
             <Button size="micro" variant="outline" onClick={() => setOpen(true)}>
               {gt({ context: "allow reading an agent's usage limits" })`Set up`}
@@ -179,7 +189,15 @@ function UsageAccessRow({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({
+  environmentId,
+  usage,
+  promptCache,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly usage: ContextWindowSnapshot;
+  readonly promptCache: ThreadDetailsUsageInput["promptCache"];
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -233,8 +251,68 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
             </>
           }
         />
+        {promptCache?.promptCacheExpiresAt && promptCache.promptCacheTtlMs ? (
+          <PromptCacheRow
+            environmentId={environmentId}
+            expiresAt={promptCache.promptCacheExpiresAt}
+            ttlMs={promptCache.promptCacheTtlMs}
+          />
+        ) : null}
       </div>
     </ThreadDetailsSection>
+  );
+}
+
+/** Time left before the prompt cache expires. Only providers that report an expiry get the row. */
+function PromptCacheRow({
+  environmentId,
+  expiresAt,
+  ttlMs,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly expiresAt: string;
+  readonly ttlMs: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const endMs = Date.parse(expiresAt);
+  // Snapshotting the time left, not the clock, stops re-renders once the cache is cold.
+  const readMsLeft = () =>
+    Math.max(
+      0,
+      Math.floor((endMs - toServerClock(environmentId, secondTick.getSnapshot())) / 1000) * 1000,
+    );
+  const msLeft = useSyncExternalStore(secondTick.subscribe, readMsLeft, readMsLeft);
+  const percent = Math.min(100, Math.round((msLeft / ttlMs) * 100));
+  const warm = msLeft > 0;
+  const duration = formatCountdown(msLeft, m);
+  const details = warm
+    ? [
+        gt`Expires ${{ time: formatUpcomingTimestamp(expiresAt, timestampFormat, endMs - msLeft, undefined, m) }}`,
+      ]
+    : [gt`The next message reads the whole context again`];
+  const title = warm ? gt`Prompt cache: ${{ duration }} left` : gt`Prompt cache expired`;
+  return (
+    <UsageRow
+      label={gt({ context: "prompt cache row label" })`Cache`}
+      fill={percent}
+      tone={warm ? limitTone(percent) : null}
+      muted
+      value={warm ? duration : gt({ context: "prompt cache has expired" })`Cold`}
+      ariaValue={title}
+      description={details}
+      tooltip={
+        <>
+          <span className="text-foreground">{title}</span>
+          {details.map((detail) => (
+            <span key={detail} className="text-muted-foreground">
+              {detail}
+            </span>
+          ))}
+        </>
+      }
+    />
   );
 }
 
@@ -270,6 +348,7 @@ function LimitRow({
       tone={limitTone(left)}
       tick={timeLeft}
       value={`${left}%`}
+      timer={resetsAt > now ? formatDuration(resetsAt - now, m) : ""}
       ariaValue={gt`${{ left }}% left`}
       description={details}
       opensUsage
@@ -322,6 +401,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
       tone={limitTone(left)}
       tick={window.paceRemainingPercent}
       value={`${left}%`}
+      timer={reset?.duration ?? ""}
       ariaValue={gt`${{ left }}% left`}
       description={details}
       opensUsage
@@ -350,6 +430,7 @@ export function UsageRow({
   tone,
   tick = null,
   value,
+  timer,
   ariaValue = value,
   description = [],
   tooltip,
@@ -363,6 +444,8 @@ export function UsageRow({
   /** A marker on the bar, from 0 to 100. */
   readonly tick?: number | null;
   readonly value: string;
+  /** Time until the window resets, in its own column. Only grids with a fourth column pass it. */
+  readonly timer?: string;
   readonly ariaValue?: string;
   /** Tooltip details a screen reader announces after the row's name. */
   readonly description?: readonly string[];
@@ -376,7 +459,7 @@ export function UsageRow({
     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
     "aria-describedby": description.length > 0 ? descriptionId : undefined,
     className: cn(
-      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+      "col-span-full grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
       opensUsage
         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
         : "cursor-default",
@@ -422,7 +505,7 @@ export function UsageRow({
           className={cn(
             // Text-only rows span the bar column so they never widen the shared value column.
             "text-end font-medium tabular-nums",
-            fill === null && "col-span-2",
+            fill === null && "col-start-2 -col-end-1",
             tone === "error"
               ? "text-error-foreground"
               : tone === "warning"
@@ -434,6 +517,9 @@ export function UsageRow({
         >
           {value}
         </span>
+        {timer !== undefined ? (
+          <span className="text-end text-muted-foreground tabular-nums">{timer}</span>
+        ) : null}
         {description.length > 0 ? (
           <span id={descriptionId} hidden>
             {description.join(". ")}
